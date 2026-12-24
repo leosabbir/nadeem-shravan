@@ -26,7 +26,11 @@ export default function App() {
   const [muted, setMuted] = useState(false);
 
   const audioRef = useRef(null);
-  const shouldPlayRef = useRef(false);
+  const mutedRef = useRef(false);
+  // Latest values for callbacks that must not go stale (media-session
+  // handlers, the audio 'ended' handler firing with the screen off).
+  const stateRef = useRef({});
+  stateRef.current = { playlist, current, isPlaying };
 
   useEffect(() => {
     let cancelled = false;
@@ -40,22 +44,45 @@ export default function App() {
 
   useEffect(() => { savePlaylist(localStorage, playlist); }, [playlist]);
 
-  // Load (and optionally play) whenever the current track changes.
-  useEffect(() => {
+  // Start a track imperatively and synchronously: set src and call
+  // play() in the same event handler. This matters when the screen is
+  // off — routing track changes through React state + an effect delays
+  // play() past a throttled re-render, and mobile browsers then block
+  // it, leaving the next title loaded but silent. State is updated
+  // alongside for the UI, never waited on.
+  const startTrack = useCallback((track, playlistIdx, autoplay = true) => {
     const audio = audioRef.current;
-    if (!audio || !current.track) return;
-    audio.load();
+    setCurrent({ track, playlistIdx: playlistIdx ?? -1 });
     setCurrentTime(0);
-    if (shouldPlayRef.current) {
-      shouldPlayRef.current = false;
-      audio.play().catch(() => { /* autoplay blocked; user can press play */ });
+    setDuration(0);
+    if (!audio || !track) return;
+    audio.src = track.link;
+    audio.muted = mutedRef.current;
+    if (autoplay) {
+      audio.play().catch(() => {
+        // One retry once enough of the track has buffered.
+        const retry = () => { audio.play().catch(() => {}); };
+        audio.addEventListener('canplay', retry, { once: true });
+      });
     }
-  }, [current]);
+  }, []);
+
+  const stopPlayback = useCallback(() => {
+    const audio = audioRef.current;
+    setCurrent({ track: null, playlistIdx: -1 });
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    }
+  }, []);
 
   const playTrack = useCallback((track, playlistIdx) => {
-    shouldPlayRef.current = true;
-    setCurrent({ track, playlistIdx: playlistIdx ?? -1 });
-  }, []);
+    startTrack(track, playlistIdx, true);
+  }, [startTrack]);
 
   const playFromPlaylist = useCallback((idx) => {
     if (playlist.length === 0) return;
@@ -63,13 +90,56 @@ export default function App() {
     playTrack(playlist[wrapped], wrapped);
   }, [playlist, playTrack]);
 
-  const playNext = useCallback(() => {
-    playFromPlaylist(stepIndex(current.playlistIdx, playlist.length, 1));
-  }, [current.playlistIdx, playlist.length, playFromPlaylist]);
+  // Read through stateRef so the 'ended' handler and media-session
+  // buttons always act on the latest playlist/index, even when they
+  // fire while the page is hidden and React has not re-rendered.
+  const step = useCallback((delta) => {
+    const { playlist: list, current: cur } = stateRef.current;
+    if (list.length === 0) return;
+    const idx = stepIndex(cur.playlistIdx, list.length, delta);
+    startTrack(list[idx], idx, true);
+  }, [startTrack]);
 
-  const playPrev = useCallback(() => {
-    playFromPlaylist(stepIndex(current.playlistIdx, playlist.length, -1));
-  }, [current.playlistIdx, playlist.length, playFromPlaylist]);
+  const playNext = useCallback(() => step(1), [step]);
+  const playPrev = useCallback(() => step(-1), [step]);
+
+  // Media Session: tells Android/Chrome this is a media player, which
+  // keeps background playback alive and gives lock-screen controls.
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const audio = () => audioRef.current;
+    const handlers = {
+      play: () => { audio()?.play().catch(() => {}); },
+      pause: () => { audio()?.pause(); },
+      previoustrack: () => step(-1),
+      nexttrack: () => step(1),
+      seekto: (details) => {
+        const el = audio();
+        if (el && Number.isFinite(details.seekTime)) el.currentTime = details.seekTime;
+      },
+    };
+    for (const [action, handler] of Object.entries(handlers)) {
+      try { ms.setActionHandler(action, handler); } catch { /* unsupported action */ }
+    }
+    return () => {
+      for (const action of Object.keys(handlers)) {
+        try { ms.setActionHandler(action, null); } catch { /* ignore */ }
+      }
+    };
+  }, [step]);
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.metadata = current.track
+      ? new MediaMetadata({ title: current.track.title, artist: 'Nadeem-Shravan' })
+      : null;
+  }, [current.track]);
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+  }, [isPlaying]);
 
   const selectAlbum = useCallback(async (albumName) => {
     setSidebarOpen(false);
@@ -89,29 +159,28 @@ export default function App() {
   const playAll = useCallback((songs) => {
     if (songs.length === 0) return;
     setPlaylist(songs);
-    shouldPlayRef.current = true;
-    setCurrent({ track: songs[0], playlistIdx: 0 });
-  }, []);
+    stateRef.current = { ...stateRef.current, playlist: songs };
+    startTrack(songs[0], 0, true);
+  }, [startTrack]);
 
   const clearPlaylist = useCallback(() => {
     // The original forgot to persist this; the save effect above fixes that.
     setPlaylist([]);
-    setCurrent({ track: null, playlistIdx: -1 });
-  }, []);
+    stopPlayback();
+  }, [stopPlayback]);
 
   const removeFromPlaylist = useCallback((idx) => {
     const result = removeTrack(playlist, idx, current.playlistIdx);
     setPlaylist(result.playlist);
     if (result.playlist.length === 0) {
-      setCurrent({ track: null, playlistIdx: -1 });
+      stopPlayback();
     } else if (result.removedCurrent) {
       // Keep playing (or stay paused) with the track that took its place.
-      shouldPlayRef.current = isPlaying;
-      setCurrent({ track: result.playlist[result.currentIdx], playlistIdx: result.currentIdx });
+      startTrack(result.playlist[result.currentIdx], result.currentIdx, isPlaying);
     } else {
       setCurrent((prev) => ({ ...prev, playlistIdx: result.currentIdx }));
     }
-  }, [playlist, current.playlistIdx, isPlaying]);
+  }, [playlist, current.playlistIdx, isPlaying, startTrack, stopPlayback]);
 
   const togglePlay = useCallback(() => {
     const audio = audioRef.current;
@@ -119,6 +188,10 @@ export default function App() {
     if (audio.paused) audio.play().catch(() => {});
     else audio.pause();
   }, [current.track]);
+
+  const nextTrack = playlist.length > 0 && current.playlistIdx >= 0
+    ? playlist[stepIndex(current.playlistIdx, playlist.length, 1)]
+    : null;
 
   const albumList = (
     <AlbumList
@@ -169,6 +242,7 @@ export default function App() {
       <MusicPlayer
         audioRef={audioRef}
         track={current.track}
+        nextTrack={nextTrack}
         isPlaying={isPlaying}
         currentTime={currentTime}
         duration={duration}
@@ -180,10 +254,23 @@ export default function App() {
         onToggleMute={() => {
           const next = !muted;
           setMuted(next);
+          mutedRef.current = next;
           if (audioRef.current) audioRef.current.muted = next;
         }}
         onViewPlaylist={() => setView({ mode: 'playlist', albumName: null, songs: [] })}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onTimeUpdate={(e) => {
+          const el = e.currentTarget;
+          setCurrentTime(el.currentTime);
+          if ('mediaSession' in navigator && Number.isFinite(el.duration) && el.duration > 0) {
+            try {
+              navigator.mediaSession.setPositionState({
+                duration: el.duration,
+                playbackRate: el.playbackRate,
+                position: Math.min(el.currentTime, el.duration),
+              });
+            } catch { /* position state is best-effort */ }
+          }
+        }}
         onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}

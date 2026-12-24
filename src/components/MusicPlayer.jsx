@@ -7,6 +7,7 @@ import { formatTime } from '../lib/playlist.js';
 export default function MusicPlayer({
   audioRef,
   track,
+  nextTrack,
   isPlaying,
   currentTime,
   duration,
@@ -59,16 +60,23 @@ export default function MusicPlayer({
         />
         <span className="time">{formatTime(duration)}</span>
       </div>
+      {/* src is set imperatively by App.startTrack so play() can be
+          called synchronously in the 'ended' handler (screen-off
+          auto-advance); React must not own/reset it here. */}
       <audio
         ref={audioRef}
-        src={track?.link}
-        preload="metadata"
+        preload="auto"
         onTimeUpdate={onTimeUpdate}
         onLoadedMetadata={onLoadedMetadata}
         onPlay={onPlay}
         onPause={onPause}
         onEnded={onEnded}
       />
+      {/* Buffer the next song while this one plays, so the screen-off
+          transition starts instantly from cache. */}
+      {nextTrack && nextTrack.link !== track?.link && (
+        <audio preload="auto" src={nextTrack.link} aria-hidden="true" hidden />
+      )}
     </div>
   );
 }
