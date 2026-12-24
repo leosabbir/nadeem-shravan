@@ -4,14 +4,20 @@ import { formatTime } from '../lib/playlist.js';
 // no direct DOM scrubber manipulation, no .ico icon files.
 // Progress comes from the audio element's own timeupdate event and
 // seeking uses a real <input type="range"> (keyboard accessible).
+//
+// Two <audio> elements swap roles (see App.jsx): the idle one preloads
+// the next song so screen-off auto-advance never has to start a fresh
+// source in the background. Their src is managed imperatively by App;
+// React must not own/reset it here.
 export default function MusicPlayer({
-  audioRef,
+  slotRefs,
   track,
-  nextTrack,
   isPlaying,
   currentTime,
   duration,
   muted,
+  keepScreenOn,
+  onToggleKeepScreenOn,
   onTogglePlay,
   onNext,
   onPrev,
@@ -45,6 +51,14 @@ export default function MusicPlayer({
           <button className="media-button" aria-label={muted ? 'Unmute' : 'Mute'} onClick={onToggleMute}>
             {muted ? '🔇' : '🔊'}
           </button>
+          <button
+            className={`keep-screen-button${keepScreenOn ? ' on' : ''}`}
+            aria-pressed={keepScreenOn}
+            title="Keep the screen on while playing (uses more battery)"
+            onClick={onToggleKeepScreenOn}
+          >
+            {keepScreenOn ? '☀ Screen on' : '☀ Keep screen on'}
+          </button>
         </div>
         <span className="time">{formatTime(currentTime)}</span>
         <input
@@ -60,23 +74,18 @@ export default function MusicPlayer({
         />
         <span className="time">{formatTime(duration)}</span>
       </div>
-      {/* src is set imperatively by App.startTrack so play() can be
-          called synchronously in the 'ended' handler (screen-off
-          auto-advance); React must not own/reset it here. */}
-      <audio
-        ref={audioRef}
-        preload="auto"
-        onTimeUpdate={onTimeUpdate}
-        onLoadedMetadata={onLoadedMetadata}
-        onPlay={onPlay}
-        onPause={onPause}
-        onEnded={onEnded}
-      />
-      {/* Buffer the next song while this one plays, so the screen-off
-          transition starts instantly from cache. */}
-      {nextTrack && nextTrack.link !== track?.link && (
-        <audio preload="auto" src={nextTrack.link} aria-hidden="true" hidden />
-      )}
+      {[0, 1].map((slot) => (
+        <audio
+          key={slot}
+          ref={(el) => { slotRefs.current[slot] = el; }}
+          preload="auto"
+          onTimeUpdate={(e) => onTimeUpdate(slot, e)}
+          onLoadedMetadata={(e) => onLoadedMetadata(slot, e)}
+          onPlay={() => onPlay(slot)}
+          onPause={() => onPause(slot)}
+          onEnded={() => onEnded(slot)}
+        />
+      ))}
     </div>
   );
 }

@@ -6,11 +6,26 @@ import { DEFAULT_PLAYLIST } from './data/fallback.js';
 import { fetchAlbumDetails, fetchAlbums } from './lib/api.js';
 import { loadPlaylist, removeTrack, savePlaylist, stepIndex } from './lib/playlist.js';
 
+// A tiny silent WAV used to "unlock" both audio elements inside a user
+// gesture, so either one may start playback later with the screen off.
+const SILENT_WAV =
+  'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+
 // Modernized App: class component -> hooks, axios -> fetch,
 // react-device-detect -> CSS, react-sidebar -> a small built-in drawer.
 // Behaviour preserved: album list, album view, Play All / Add All,
 // localStorage playlist ("ns-songs"), next/prev with wraparound,
 // auto-advance on track end, mute, seek.
+//
+// Screen-off auto-advance (the hard part): mobile browsers refuse to
+// start a *fresh* source in the background. Changing src on the playing
+// element and calling play() in the 'ended' handler is not enough on
+// every browser. So playback uses two audio elements that swap roles:
+// while one plays, the next song is preloaded into the other (which was
+// unlocked by an earlier tap). At track end we synchronously play the
+// preloaded element — no fresh load, no React re-render in between.
+// Media Session gives lock-screen controls, and an optional wake lock
+// can keep the screen on as a fallback.
 export default function App() {
   const [albums, setAlbums] = useState([]);
   const [offline, setOffline] = useState(false);
@@ -24,13 +39,25 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [muted, setMuted] = useState(false);
+  const [keepScreenOn, setKeepScreenOn] = useState(
+    () => localStorage.getItem('ns-keep-screen-on') === '1',
+  );
 
-  const audioRef = useRef(null);
+  const slotRefs = useRef([null, null]); // the two <audio> elements
+  const activeSlotRef = useRef(0);
+  const slotTrackRef = useRef([null, null]); // link loaded in each slot
+  const unlockedRef = useRef([false, false]);
   const mutedRef = useRef(false);
+  const wakeLockRef = useRef(null);
   // Latest values for callbacks that must not go stale (media-session
   // handlers, the audio 'ended' handler firing with the screen off).
   const stateRef = useRef({});
   stateRef.current = { playlist, current, isPlaying };
+
+  const activeAudio = useCallback(
+    () => slotRefs.current[activeSlotRef.current],
+    [],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -44,40 +71,99 @@ export default function App() {
 
   useEffect(() => { savePlaylist(localStorage, playlist); }, [playlist]);
 
-  // Start a track imperatively and synchronously: set src and call
-  // play() in the same event handler. This matters when the screen is
-  // off — routing track changes through React state + an effect delays
-  // play() past a throttled re-render, and mobile browsers then block
-  // it, leaving the next title loaded but silent. State is updated
-  // alongside for the UI, never waited on.
-  const startTrack = useCallback((track, playlistIdx, autoplay = true) => {
-    const audio = audioRef.current;
-    setCurrent({ track, playlistIdx: playlistIdx ?? -1 });
-    setCurrentTime(0);
-    setDuration(0);
-    if (!audio || !track) return;
-    audio.src = track.link;
-    audio.muted = mutedRef.current;
-    if (autoplay) {
-      audio.play().catch(() => {
+  // Unlock both elements on the first tap anywhere: play a silent clip
+  // (muted) in each so the browser later lets either start in the
+  // background. Runs before click handlers, so it never fights playback.
+  useEffect(() => {
+    const unlock = () => {
+      slotRefs.current.forEach((el, slot) => {
+        if (!el || unlockedRef.current[slot] || slotTrackRef.current[slot]) return;
+        unlockedRef.current[slot] = true;
+        el.muted = true;
+        el.src = SILENT_WAV;
+        el.play()
+          .then(() => {
+            el.pause();
+            el.removeAttribute('src');
+            el.load();
+            el.muted = mutedRef.current;
+          })
+          .catch(() => { el.muted = mutedRef.current; });
+      });
+    };
+    document.addEventListener('pointerdown', unlock, { capture: true });
+    return () => document.removeEventListener('pointerdown', unlock, { capture: true });
+  }, []);
+
+  const playElement = useCallback((el) => {
+    el.muted = mutedRef.current;
+    const attempt = el.play();
+    if (attempt) {
+      attempt.catch(() => {
         // One retry once enough of the track has buffered.
-        const retry = () => { audio.play().catch(() => {}); };
-        audio.addEventListener('canplay', retry, { once: true });
+        el.addEventListener('canplay', () => { el.play().catch(() => {}); }, { once: true });
       });
     }
   }, []);
 
+  // Preload the track after `idx` into the idle slot.
+  const preloadNext = useCallback((list, idx) => {
+    if (!list || list.length === 0 || idx < 0) return;
+    const next = list[stepIndex(idx, list.length, 1)];
+    const idle = 1 - activeSlotRef.current;
+    const el = slotRefs.current[idle];
+    if (!el || !next || slotTrackRef.current[idle] === next.link) return;
+    slotTrackRef.current[idle] = next.link;
+    el.preload = 'auto';
+    el.src = next.link;
+    el.load();
+  }, []);
+
+  // Start a track now. If it is already preloaded in the idle slot,
+  // swap slots and play it synchronously (the screen-off path);
+  // otherwise load it into the active slot. State mirrors for the UI.
+  const startTrack = useCallback((track, playlistIdx, autoplay = true) => {
+    if (!track) return;
+    const idx = playlistIdx ?? -1;
+    setCurrent({ track, playlistIdx: idx });
+    stateRef.current = {
+      ...stateRef.current,
+      current: { track, playlistIdx: idx },
+    };
+    setCurrentTime(0);
+    setDuration(0);
+
+    const idle = 1 - activeSlotRef.current;
+    if (slotTrackRef.current[idle] === track.link && slotRefs.current[idle]) {
+      const old = activeAudio();
+      if (old) old.pause();
+      activeSlotRef.current = idle;
+      const el = slotRefs.current[idle];
+      el.currentTime = 0;
+      if (autoplay) playElement(el);
+    } else {
+      const el = activeAudio();
+      if (!el) return;
+      slotTrackRef.current[activeSlotRef.current] = track.link;
+      el.src = track.link;
+      if (autoplay) playElement(el);
+      else el.load();
+    }
+    preloadNext(stateRef.current.playlist, idx);
+  }, [activeAudio, playElement, preloadNext]);
+
   const stopPlayback = useCallback(() => {
-    const audio = audioRef.current;
     setCurrent({ track: null, playlistIdx: -1 });
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(0);
-    if (audio) {
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
-    }
+    slotRefs.current.forEach((el, slot) => {
+      if (!el) return;
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+      slotTrackRef.current[slot] = null;
+    });
   }, []);
 
   const playTrack = useCallback((track, playlistIdx) => {
@@ -85,10 +171,11 @@ export default function App() {
   }, [startTrack]);
 
   const playFromPlaylist = useCallback((idx) => {
-    if (playlist.length === 0) return;
-    const wrapped = ((idx % playlist.length) + playlist.length) % playlist.length;
-    playTrack(playlist[wrapped], wrapped);
-  }, [playlist, playTrack]);
+    const list = stateRef.current.playlist;
+    if (list.length === 0) return;
+    const wrapped = ((idx % list.length) + list.length) % list.length;
+    playTrack(list[wrapped], wrapped);
+  }, [playTrack]);
 
   // Read through stateRef so the 'ended' handler and media-session
   // buttons always act on the latest playlist/index, even when they
@@ -103,19 +190,28 @@ export default function App() {
   const playNext = useCallback(() => step(1), [step]);
   const playPrev = useCallback(() => step(-1), [step]);
 
+  const handleEnded = useCallback((slot) => {
+    if (slot !== activeSlotRef.current) return;
+    step(1);
+  }, [step]);
+
+  // If the playlist changes under the current track, refresh preload.
+  useEffect(() => {
+    preloadNext(playlist, current.playlistIdx);
+  }, [playlist, current.playlistIdx, preloadNext]);
+
   // Media Session: tells Android/Chrome this is a media player, which
   // keeps background playback alive and gives lock-screen controls.
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
-    const audio = () => audioRef.current;
     const handlers = {
-      play: () => { audio()?.play().catch(() => {}); },
-      pause: () => { audio()?.pause(); },
+      play: () => { const el = activeAudio(); if (el) playElement(el); },
+      pause: () => { activeAudio()?.pause(); },
       previoustrack: () => step(-1),
       nexttrack: () => step(1),
       seekto: (details) => {
-        const el = audio();
+        const el = activeAudio();
         if (el && Number.isFinite(details.seekTime)) el.currentTime = details.seekTime;
       },
     };
@@ -127,7 +223,7 @@ export default function App() {
         try { ms.setActionHandler(action, null); } catch { /* ignore */ }
       }
     };
-  }, [step]);
+  }, [step, activeAudio, playElement]);
 
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
@@ -140,6 +236,37 @@ export default function App() {
     if (!('mediaSession' in navigator)) return;
     navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
   }, [isPlaying]);
+
+  // Optional wake lock: keep the screen on while playing (fallback for
+  // browsers that still refuse background starts). Re-acquired when
+  // the page becomes visible again, since the OS drops it on hide.
+  useEffect(() => {
+    localStorage.setItem('ns-keep-screen-on', keepScreenOn ? '1' : '0');
+    if (!keepScreenOn || !isPlaying || !('wakeLock' in navigator)) {
+      wakeLockRef.current?.release().catch(() => {});
+      wakeLockRef.current = null;
+      return undefined;
+    }
+    let cancelled = false;
+    const acquire = async () => {
+      try {
+        const lock = await navigator.wakeLock.request('screen');
+        if (cancelled) { lock.release().catch(() => {}); return; }
+        wakeLockRef.current = lock;
+      } catch { /* wake lock is best-effort */ }
+    };
+    acquire();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') acquire();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
+      wakeLockRef.current?.release().catch(() => {});
+      wakeLockRef.current = null;
+    };
+  }, [keepScreenOn, isPlaying]);
 
   const selectAlbum = useCallback(async (albumName) => {
     setSidebarOpen(false);
@@ -172,6 +299,7 @@ export default function App() {
   const removeFromPlaylist = useCallback((idx) => {
     const result = removeTrack(playlist, idx, current.playlistIdx);
     setPlaylist(result.playlist);
+    stateRef.current = { ...stateRef.current, playlist: result.playlist };
     if (result.playlist.length === 0) {
       stopPlayback();
     } else if (result.removedCurrent) {
@@ -183,15 +311,11 @@ export default function App() {
   }, [playlist, current.playlistIdx, isPlaying, startTrack, stopPlayback]);
 
   const togglePlay = useCallback(() => {
-    const audio = audioRef.current;
-    if (!audio || !current.track) return;
-    if (audio.paused) audio.play().catch(() => {});
-    else audio.pause();
-  }, [current.track]);
-
-  const nextTrack = playlist.length > 0 && current.playlistIdx >= 0
-    ? playlist[stepIndex(current.playlistIdx, playlist.length, 1)]
-    : null;
+    const el = activeAudio();
+    if (!el || !stateRef.current.current.track) return;
+    if (el.paused) playElement(el);
+    else el.pause();
+  }, [activeAudio, playElement]);
 
   const albumList = (
     <AlbumList
@@ -240,25 +364,32 @@ export default function App() {
       </div>
 
       <MusicPlayer
-        audioRef={audioRef}
+        slotRefs={slotRefs}
+        activeSlotRef={activeSlotRef}
         track={current.track}
-        nextTrack={nextTrack}
         isPlaying={isPlaying}
         currentTime={currentTime}
         duration={duration}
         muted={muted}
+        keepScreenOn={keepScreenOn}
+        onToggleKeepScreenOn={() => setKeepScreenOn((v) => !v)}
         onTogglePlay={togglePlay}
         onNext={playNext}
         onPrev={playPrev}
-        onSeek={(t) => { if (audioRef.current) audioRef.current.currentTime = t; setCurrentTime(t); }}
+        onSeek={(t) => {
+          const el = activeAudio();
+          if (el) el.currentTime = t;
+          setCurrentTime(t);
+        }}
         onToggleMute={() => {
           const next = !muted;
           setMuted(next);
           mutedRef.current = next;
-          if (audioRef.current) audioRef.current.muted = next;
+          slotRefs.current.forEach((el) => { if (el) el.muted = next; });
         }}
         onViewPlaylist={() => setView({ mode: 'playlist', albumName: null, songs: [] })}
-        onTimeUpdate={(e) => {
+        onTimeUpdate={(slot, e) => {
+          if (slot !== activeSlotRef.current) return;
           const el = e.currentTarget;
           setCurrentTime(el.currentTime);
           if ('mediaSession' in navigator && Number.isFinite(el.duration) && el.duration > 0) {
@@ -271,10 +402,12 @@ export default function App() {
             } catch { /* position state is best-effort */ }
           }
         }}
-        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onEnded={playNext}
+        onLoadedMetadata={(slot, e) => {
+          if (slot === activeSlotRef.current) setDuration(e.currentTarget.duration || 0);
+        }}
+        onPlay={(slot) => { if (slot === activeSlotRef.current) setIsPlaying(true); }}
+        onPause={(slot) => { if (slot === activeSlotRef.current) setIsPlaying(false); }}
+        onEnded={handleEnded}
       />
     </div>
   );

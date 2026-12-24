@@ -129,6 +129,12 @@ header hr {
 .media-button:disabled { opacity: 0.4; cursor: default; }
 .media-button.play-pause { width: 48px; height: 48px; font-size: 22px; }
 .scrubber { flex: 1; accent-color: #1fc8db; cursor: pointer; }
+.keep-screen-button {
+  background: none; border: 1px solid rgba(255, 255, 255, 0.35); color: var(--text);
+  cursor: pointer; height: 32px; padding: 0 10px; font-size: 12px; border-radius: 16px;
+  white-space: nowrap;
+}
+.keep-screen-button.on { background: rgba(31, 200, 219, 0.25); border-color: #1fc8db; }
 .time { font-size: 12px; min-width: 34px; text-align: center; }
 
 /* Mobile: album list becomes a drawer (replaces react-sidebar) */
