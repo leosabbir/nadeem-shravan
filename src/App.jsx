@@ -8,6 +8,18 @@ import { loadPlaylist, removeTrack, savePlaylist, stepIndex } from './lib/playli
 
 // A tiny silent WAV used to "unlock" both audio elements inside a user
 // gesture, so either one may start playback later with the screen off.
+const DEBUG = typeof window !== 'undefined'
+  && new URLSearchParams(window.location.search).has('debug');
+
+function debugLog(message) {
+  if (!DEBUG) return;
+  try {
+    const logs = JSON.parse(localStorage.getItem('ns-debug-log') || '[]');
+    logs.push(`${new Date().toISOString().slice(11, 19)} ${message} vis=${document.visibilityState}`);
+    localStorage.setItem('ns-debug-log', JSON.stringify(logs.slice(-60)));
+  } catch { /* debug only */ }
+}
+
 const SILENT_WAV =
   'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
 
@@ -44,6 +56,7 @@ export default function App() {
   const slotTrackRef = useRef([null, null]); // link loaded in each slot
   const unlockedRef = useRef([false, false]);
   const mutedRef = useRef(false);
+  const transitionedRef = useRef(null); // track key already early-swapped from
   // Latest values for callbacks that must not go stale (media-session
   // handlers, the audio 'ended' handler firing with the screen off).
   const stateRef = useRef({});
@@ -78,9 +91,14 @@ export default function App() {
         el.src = SILENT_WAV;
         el.play()
           .then(() => {
-            el.pause();
-            el.removeAttribute('src');
-            el.load();
+            // Guard the race: a click right after pointerdown may have
+            // already loaded a real track into this element. Only clear
+            // it if it still holds the silent unlock clip.
+            if (el.src === SILENT_WAV && !slotTrackRef.current[slot]) {
+              el.pause();
+              el.removeAttribute('src');
+              el.load();
+            }
             el.muted = mutedRef.current;
           })
           .catch(() => { el.muted = mutedRef.current; });
@@ -92,12 +110,19 @@ export default function App() {
 
   const playElement = useCallback((el) => {
     el.muted = mutedRef.current;
+    debugLog(`play() readyState=${el.readyState} paused=${el.paused}`);
     const attempt = el.play();
     if (attempt) {
-      attempt.catch(() => {
-        // One retry once enough of the track has buffered.
-        el.addEventListener('canplay', () => { el.play().catch(() => {}); }, { once: true });
-      });
+      attempt
+        .then(() => debugLog('play() ok'))
+        .catch((err) => {
+          debugLog(`play() rejected: ${err?.name || err}`);
+          // One retry once enough of the track has buffered.
+          el.addEventListener('canplay', () => {
+            debugLog('canplay retry');
+            el.play().catch((e) => debugLog(`retry rejected: ${e?.name || e}`));
+          }, { once: true });
+        });
     }
   }, []);
 
@@ -112,6 +137,27 @@ export default function App() {
     el.preload = 'auto';
     el.src = next.link;
     el.load();
+    debugLog(`preload next into slot ${idle}: ${next.title}`);
+    // Prime the idle element: a brief muted play marks it as played
+    // and forces real buffering (preload alone is often ignored on
+    // Android Chrome), so the screen-off swap starts instantly.
+    el.muted = true;
+    const prime = el.play();
+    if (prime) {
+      prime
+        .then(() => {
+          if (activeSlotRef.current !== idle && slotTrackRef.current[idle] === next.link) {
+            el.pause();
+            el.currentTime = 0;
+            el.muted = mutedRef.current;
+            debugLog(`primed slot ${idle} readyState=${el.readyState}`);
+          }
+        })
+        .catch((err) => {
+          el.muted = mutedRef.current;
+          debugLog(`prime rejected: ${err?.name || err}`);
+        });
+    }
   }, []);
 
   // Start a track now. If it is already preloaded in the idle slot,
@@ -120,6 +166,8 @@ export default function App() {
   const startTrack = useCallback((track, playlistIdx, autoplay = true) => {
     if (!track) return;
     const idx = playlistIdx ?? -1;
+    transitionedRef.current = null;
+    debugLog(`startTrack idx=${idx} ${track.title}`);
     setCurrent({ track, playlistIdx: idx });
     stateRef.current = {
       ...stateRef.current,
@@ -186,6 +234,7 @@ export default function App() {
   const playPrev = useCallback(() => step(-1), [step]);
 
   const handleEnded = useCallback((slot) => {
+    debugLog(`ended slot=${slot} active=${activeSlotRef.current}`);
     if (slot !== activeSlotRef.current) return;
     step(1);
   }, [step]);
@@ -327,6 +376,15 @@ export default function App() {
         />
       </div>
 
+      {DEBUG && (
+        <pre className="debug-log">
+          {(() => {
+            try { return JSON.parse(localStorage.getItem('ns-debug-log') || '[]').join('\n'); }
+            catch { return ''; }
+          })()}
+        </pre>
+      )}
+
       <MusicPlayer
         slotRefs={slotRefs}
         activeSlotRef={activeSlotRef}
@@ -354,6 +412,21 @@ export default function App() {
           if (slot !== activeSlotRef.current) return;
           const el = e.currentTarget;
           setCurrentTime(el.currentTime);
+          // Early swap: start the preloaded next song ~1s before this
+          // one ends, while media is still playing. Android Chrome
+          // allows starting playback then; after 'ended' (nothing
+          // playing, screen off) it often refuses.
+          const { playlist: list, current: cur, isPlaying: playing } = stateRef.current;
+          if (
+            playing && list.length > 1 && cur.playlistIdx >= 0
+            && Number.isFinite(el.duration) && el.duration > 0
+            && el.duration - el.currentTime <= 1.0
+            && transitionedRef.current !== `${cur.playlistIdx}:${cur.track?.link}`
+          ) {
+            transitionedRef.current = `${cur.playlistIdx}:${cur.track?.link}`;
+            debugLog(`early swap at ${el.currentTime.toFixed(2)}/${el.duration.toFixed(2)}`);
+            step(1);
+          }
           if ('mediaSession' in navigator && Number.isFinite(el.duration) && el.duration > 0) {
             try {
               navigator.mediaSession.setPositionState({

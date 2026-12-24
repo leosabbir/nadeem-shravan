@@ -151,3 +151,10 @@ header hr {
   .player-row { flex-wrap: wrap; justify-content: center; }
   .scrubber { order: 3; flex-basis: 100%; }
 }
+
+.debug-log {
+  position: fixed; left: 8px; right: 8px; bottom: 150px; max-height: 40vh;
+  overflow: auto; background: rgba(0, 0, 0, 0.85); color: #9fe870;
+  font-size: 11px; padding: 10px; border-radius: 8px; z-index: 50;
+  white-space: pre-wrap; word-break: break-all;
+}
