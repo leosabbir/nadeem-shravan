@@ -16,8 +16,6 @@ export default function MusicPlayer({
   currentTime,
   duration,
   muted,
-  keepScreenOn,
-  onToggleKeepScreenOn,
   onTogglePlay,
   onNext,
   onPrev,
@@ -50,14 +48,6 @@ export default function MusicPlayer({
           <button className="media-button" aria-label="Play next" onClick={onNext}>⏭</button>
           <button className="media-button" aria-label={muted ? 'Unmute' : 'Mute'} onClick={onToggleMute}>
             {muted ? '🔇' : '🔊'}
-          </button>
-          <button
-            className={`keep-screen-button${keepScreenOn ? ' on' : ''}`}
-            aria-pressed={keepScreenOn}
-            title="Keep the screen on while playing (uses more battery)"
-            onClick={onToggleKeepScreenOn}
-          >
-            {keepScreenOn ? '☀ Screen on' : '☀ Keep screen on'}
           </button>
         </div>
         <span className="time">{formatTime(currentTime)}</span>

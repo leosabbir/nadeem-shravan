@@ -24,8 +24,7 @@ const SILENT_WAV =
 // while one plays, the next song is preloaded into the other (which was
 // unlocked by an earlier tap). At track end we synchronously play the
 // preloaded element — no fresh load, no React re-render in between.
-// Media Session gives lock-screen controls, and an optional wake lock
-// can keep the screen on as a fallback.
+// Media Session gives lock-screen controls.
 export default function App() {
   const [albums, setAlbums] = useState([]);
   const [offline, setOffline] = useState(false);
@@ -39,16 +38,12 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [muted, setMuted] = useState(false);
-  const [keepScreenOn, setKeepScreenOn] = useState(
-    () => localStorage.getItem('ns-keep-screen-on') === '1',
-  );
 
   const slotRefs = useRef([null, null]); // the two <audio> elements
   const activeSlotRef = useRef(0);
   const slotTrackRef = useRef([null, null]); // link loaded in each slot
   const unlockedRef = useRef([false, false]);
   const mutedRef = useRef(false);
-  const wakeLockRef = useRef(null);
   // Latest values for callbacks that must not go stale (media-session
   // handlers, the audio 'ended' handler firing with the screen off).
   const stateRef = useRef({});
@@ -237,37 +232,6 @@ export default function App() {
     navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
   }, [isPlaying]);
 
-  // Optional wake lock: keep the screen on while playing (fallback for
-  // browsers that still refuse background starts). Re-acquired when
-  // the page becomes visible again, since the OS drops it on hide.
-  useEffect(() => {
-    localStorage.setItem('ns-keep-screen-on', keepScreenOn ? '1' : '0');
-    if (!keepScreenOn || !isPlaying || !('wakeLock' in navigator)) {
-      wakeLockRef.current?.release().catch(() => {});
-      wakeLockRef.current = null;
-      return undefined;
-    }
-    let cancelled = false;
-    const acquire = async () => {
-      try {
-        const lock = await navigator.wakeLock.request('screen');
-        if (cancelled) { lock.release().catch(() => {}); return; }
-        wakeLockRef.current = lock;
-      } catch { /* wake lock is best-effort */ }
-    };
-    acquire();
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') acquire();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      cancelled = true;
-      document.removeEventListener('visibilitychange', onVisible);
-      wakeLockRef.current?.release().catch(() => {});
-      wakeLockRef.current = null;
-    };
-  }, [keepScreenOn, isPlaying]);
-
   const selectAlbum = useCallback(async (albumName) => {
     setSidebarOpen(false);
     setAlbumLoading(true);
@@ -371,8 +335,6 @@ export default function App() {
         currentTime={currentTime}
         duration={duration}
         muted={muted}
-        keepScreenOn={keepScreenOn}
-        onToggleKeepScreenOn={() => setKeepScreenOn((v) => !v)}
         onTogglePlay={togglePlay}
         onNext={playNext}
         onPrev={playPrev}
