@@ -55,6 +55,7 @@ export default function App() {
   const activeSlotRef = useRef(0);
   const slotTrackRef = useRef([null, null]); // link loaded in each slot
   const unlockedRef = useRef([false, false]);
+  const primingRef = useRef([false, false]); // idle slot silently priming
   const mutedRef = useRef(false);
   const transitionedRef = useRef(null); // track key already early-swapped from
   // Latest values for callbacks that must not go stale (media-session
@@ -88,6 +89,7 @@ export default function App() {
         if (!el || unlockedRef.current[slot] || slotTrackRef.current[slot]) return;
         unlockedRef.current[slot] = true;
         el.muted = true;
+        el.volume = 0;
         el.src = SILENT_WAV;
         el.play()
           .then(() => {
@@ -100,8 +102,9 @@ export default function App() {
               el.load();
             }
             el.muted = mutedRef.current;
+            el.volume = 1;
           })
-          .catch(() => { el.muted = mutedRef.current; });
+          .catch(() => { el.muted = mutedRef.current; el.volume = 1; });
       });
     };
     document.addEventListener('pointerdown', unlock, { capture: true });
@@ -110,6 +113,7 @@ export default function App() {
 
   const playElement = useCallback((el) => {
     el.muted = mutedRef.current;
+    el.volume = 1;
     debugLog(`play() readyState=${el.readyState} paused=${el.paused}`);
     const attempt = el.play();
     if (attempt) {
@@ -142,21 +146,31 @@ export default function App() {
     // and forces real buffering (preload alone is often ignored on
     // Android Chrome), so the screen-off swap starts instantly.
     el.muted = true;
+    el.volume = 0; // belt and braces: priming must never be audible
+    primingRef.current[idle] = true;
     const prime = el.play();
     if (prime) {
       prime
         .then(() => {
+          primingRef.current[idle] = false;
           if (activeSlotRef.current !== idle && slotTrackRef.current[idle] === next.link) {
             el.pause();
             el.currentTime = 0;
             el.muted = mutedRef.current;
+            el.volume = 1;
             debugLog(`primed slot ${idle} readyState=${el.readyState}`);
           }
         })
         .catch((err) => {
-          el.muted = mutedRef.current;
+          primingRef.current[idle] = false;
+          if (activeSlotRef.current !== idle) {
+            el.muted = mutedRef.current;
+            el.volume = 1;
+          }
           debugLog(`prime rejected: ${err?.name || err}`);
         });
+    } else {
+      primingRef.current[idle] = false;
     }
   }, []);
 
@@ -179,12 +193,18 @@ export default function App() {
     const idle = 1 - activeSlotRef.current;
     if (slotTrackRef.current[idle] === track.link && slotRefs.current[idle]) {
       const old = activeAudio();
-      if (old) old.pause();
+      if (old) { old.pause(); old.volume = 0; }
       activeSlotRef.current = idle;
       const el = slotRefs.current[idle];
       el.currentTime = 0;
       if (autoplay) playElement(el);
     } else {
+      // Silence the idle slot too — it may be mid-prime.
+      const idleEl = slotRefs.current[idle];
+      if (idleEl && slotTrackRef.current[idle] !== track.link) {
+        idleEl.pause();
+        idleEl.volume = 0;
+      }
       const el = activeAudio();
       if (!el) return;
       slotTrackRef.current[activeSlotRef.current] = track.link;
@@ -405,7 +425,8 @@ export default function App() {
           const next = !muted;
           setMuted(next);
           mutedRef.current = next;
-          slotRefs.current.forEach((el) => { if (el) el.muted = next; });
+          const el = activeAudio();
+          if (el) el.muted = next;
         }}
         onViewPlaylist={() => setView({ mode: 'playlist', albumName: null, songs: [] })}
         onTimeUpdate={(slot, e) => {
@@ -440,7 +461,19 @@ export default function App() {
         onLoadedMetadata={(slot, e) => {
           if (slot === activeSlotRef.current) setDuration(e.currentTarget.duration || 0);
         }}
-        onPlay={(slot) => { if (slot === activeSlotRef.current) setIsPlaying(true); }}
+        onPlay={(slot) => {
+          if (slot === activeSlotRef.current) {
+            setIsPlaying(true);
+          } else if (primingRef.current[slot]) {
+            // Silent priming of the next song: keep it inaudible.
+            const el = slotRefs.current[slot];
+            if (el) { el.muted = true; el.volume = 0; }
+          } else {
+            // Only one player may ever be audible.
+            debugLog(`pausing unexpected play on idle slot ${slot}`);
+            slotRefs.current[slot]?.pause();
+          }
+        }}
         onPause={(slot) => { if (slot === activeSlotRef.current) setIsPlaying(false); }}
         onEnded={handleEnded}
       />
